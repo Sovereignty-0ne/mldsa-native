@@ -28,29 +28,50 @@ exec_prefix = exec_prefix.split(" ") if exec_prefix != "" else []
 jobs = 1
 
 
-def download_file(url, dest, token):
-    """Fetch url to dest via the authenticated contents API, retrying on failure.
-
-    Using api.github.com with a token raises the rate limit (per-user, not
-    per-IP), which avoids throttling when many CI jobs share an egress IP.
-    """
+def download_file(url, dest, token=None, retries=5):
+    """Download one immutable vector file with bounded retries and atomic write."""
     headers = {"Accept": "application/vnd.github.raw"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    for attempt in range(5):
+    temporary = dest.with_name(dest.name + ".download")
+    for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req) as resp:
-                dest.write_bytes(resp.read())
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                temporary.write_bytes(resp.read())
+            temporary.replace(dest)
             return
         except Exception as e:
-            if attempt == 4:
+            if temporary.exists():
+                temporary.unlink()
+            if attempt == retries - 1:
                 raise
             wait = 2**attempt
             if isinstance(e, urllib.error.HTTPError):
-                wait = min(int(e.headers.get("Retry-After") or wait), 60)
+                retry_after = e.headers.get("Retry-After")
+                if retry_after:
+                    try:
+                        wait = min(int(retry_after), 60)
+                    except ValueError:
+                        pass
             print(f"Download failed ({e}); retrying in {wait}s", file=sys.stderr)
             time.sleep(wait)
+
+
+# Commit of each ACVP-Server release tag that we test against. We download
+# by commit rather than by tag, because tags have been moved after their
+# release: v1.1.0.43 was moved to include hotfix patches. Other refs are
+# used as given.
+ACVP_TAG_COMMITS = {
+    "v1.1.0.41": "b121fee031dc65d32c96f4109a42a10dacbe2076",
+    "v1.1.0.42": "15c0f3deeefbfa8cb6cd32a99e1ca3b738c66bf0",
+    "v1.1.0.43": "975de31eb83d87039ec88934fdc47d8c312b892d",
+}
+
+
+def acvp_ref(version):
+    """The ACVP-Server git ref to download `version` from."""
+    return ACVP_TAG_COMMITS.get(version, version)
 
 
 def acvp_version_has_tr1(version):
@@ -64,12 +85,16 @@ def acvp_version_has_tr1(version):
 
 
 def download_acvp_files(version):
-    """Download ACVP test files for the specified version if not present."""
-    api_base = (
-        "https://api.github.com/repos/usnistgov/ACVP-Server/contents/gen-val/json-files"
-    )
+    """Acquire ACVP vectors from a pinned ACVP-Server commit.
 
-    # Files we need to download for ML-DSA
+    Prefer raw.githubusercontent.com to avoid the unauthenticated GitHub REST
+    API rate limit. Fall back to the authenticated contents API only if the
+    raw endpoint is unavailable. Both URLs address the same immutable commit.
+    """
+    ref = acvp_ref(version)
+    raw_base = f"https://raw.githubusercontent.com/usnistgov/ACVP-Server/{ref}/gen-val/json-files"
+    api_base = "https://api.github.com/repos/usnistgov/ACVP-Server/contents/gen-val/json-files"
+
     files_to_download = [
         "ML-DSA-keyGen-FIPS204/prompt.json",
         "ML-DSA-keyGen-FIPS204/expectedResults.json",
@@ -78,45 +103,51 @@ def download_acvp_files(version):
         "ML-DSA-sigVer-FIPS204/prompt.json",
         "ML-DSA-sigVer-FIPS204/expectedResults.json",
     ]
-
-    # The FIPS204-tr1 sigGen vectors add seed/expanded key-format groups.
     if acvp_version_has_tr1(version):
         files_to_download += [
             "ML-DSA-sigGen-FIPS204-tr1/prompt.json",
             "ML-DSA-sigGen-FIPS204-tr1/expectedResults.json",
         ]
 
-    # Create directory structure
-    data_dir = Path(f"test/acvp/.acvp-data/{version}/files")
+    data_dir = Path(f"test/acvp/.acvp-data/{ref}/files")
     data_dir.mkdir(parents=True, exist_ok=True)
-
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    auth = "authenticated" if token else "anonymous"
+
     for file_path in files_to_download:
         local_file = data_dir / file_path
         local_file.parent.mkdir(parents=True, exist_ok=True)
 
-        if not local_file.exists():
-            url = f"{api_base}/{file_path}?ref={version}"
-            print(f"Downloading {file_path} ({auth})...", file=sys.stderr)
+        # Never trust a cached file merely because it exists.
+        if local_file.exists():
             try:
-                download_file(url, local_file, token)
-                # Verify the file is valid JSON
-                with open(local_file, "r") as f:
-                    json.load(f)
-            except json.JSONDecodeError as e:
+                with local_file.open("r", encoding="utf-8") as cached:
+                    json.load(cached)
+                continue
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                print(f"Discarding invalid cached vector file: {local_file}", file=sys.stderr)
+                local_file.unlink()
+
+        raw_url = f"{raw_base}/{file_path}"
+        api_url = f"{api_base}/{file_path}?ref={ref}"
+        print(f"Downloading {file_path} from pinned ACVP commit {ref} (raw endpoint)...", file=sys.stderr)
+        try:
+            try:
+                download_file(raw_url, local_file, retries=2)
+            except Exception as raw_error:
                 print(
-                    f"Error: Downloaded file {file_path} is not valid JSON: {e}",
+                    f"Raw vector endpoint unavailable ({raw_error}); "
+                    "falling back to GitHub contents API.",
                     file=sys.stderr,
                 )
-                if local_file.exists():
-                    local_file.unlink()
-                return False
-            except Exception as e:
-                print(f"Error downloading {file_path}: {e}", file=sys.stderr)
-                if local_file.exists():
-                    local_file.unlink()
-                return False
+                download_file(api_url, local_file, token, retries=3)
+
+            with local_file.open("r", encoding="utf-8") as downloaded:
+                json.load(downloaded)
+        except (OSError, UnicodeError, json.JSONDecodeError, Exception) as exc:
+            print(f"Error acquiring ACVP vector {file_path}: {exc}", file=sys.stderr)
+            if local_file.exists():
+                local_file.unlink()
+            return False
 
     return True
 
@@ -138,27 +169,22 @@ def detect_supported_modes():
     acvp_call = exec_prefix + [acvp_bin, "--info"]
     try:
         result = subprocess.run(acvp_call, encoding="utf-8", capture_output=True)
-        if result.returncode != 0:
-            err(
-                f"Warning: {acvp_call} failed (rc={result.returncode}), assuming all modes supported"
-            )
-            return {"keyGen", "sigGen", "sigVer"}
-        modes = set()
-        for line in result.stdout.splitlines():
-            line = line.strip()
-            if line in ("keyGen", "sigGen", "sigVer"):
-                modes.add(line)
-        return modes
     except FileNotFoundError:
-        err(f"Warning: {acvp_bin} not found, assuming all modes supported")
-        return {"keyGen", "sigGen", "sigVer"}
+        err(f"Error: {acvp_call[0]} not found")
+        sys.exit(1)
+    if result.returncode != 0:
+        err(f"Error: {acvp_call} failed (rc={result.returncode})")
+        sys.exit(1)
+    modes = set()
+    for line in result.stdout.splitlines():
+        line = line.strip()
+        if line in ("keyGen", "sigGen", "sigVer"):
+            modes.add(line)
+    return modes
 
 
-def loadDefaultAcvpData(version, supported_modes=None):
-    if supported_modes is None:
-        supported_modes = {"keyGen", "sigGen", "sigVer"}
-
-    data_dir = f"test/acvp/.acvp-data/{version}/files"
+def loadDefaultAcvpData(version, supported_modes):
+    data_dir = f"test/acvp/.acvp-data/{acvp_ref(version)}/files"
     acvp_jsons_for_version = [
         (
             "keyGen",
@@ -486,8 +512,14 @@ def run_sigVer_test(tg, tc):
         ]
 
     result = subprocess.run(acvp_call, encoding="utf-8", capture_output=True)
+    if result.returncode != 0:
+        err("FAIL!")
+        err(f"{acvp_call} failed with error code {result.returncode}")
+        err(result.stderr)
+        exit(1)
     # Extract results
-    results["testPassed"] = result.returncode == 0
+    out = dict(line.split("=") for line in result.stdout.splitlines())
+    results["testPassed"] = out["valid"] == "1"
     return results
 
 
@@ -593,9 +625,7 @@ def runTest(data, output):
     info(f"ALL GOOD! ({cases} cases in {time.time() - start:.1f}s)")
 
 
-def test(
-    prompt, expected, output, version, supported_modes=None, skip_unsupported=False
-):
+def test(prompt, expected, output, version, supported_modes, skip_unsupported=False):
     assert prompt is not None or output is None, (
         "cannot produce output if there is no input"
     )
@@ -617,7 +647,7 @@ def test(
 
     # Seed key-format cases require keyGen to expand the key; drop them when the
     # build does not provide it (unconditionally, unlike --skip-unsupported).
-    if supported_modes is not None and "keyGen" not in supported_modes:
+    if "keyGen" not in supported_modes:
         seed_reasons = filter_test_cases(data, seed_key_format)
         if seed_reasons:
             summary = ", ".join(sorted(set(seed_reasons)))
